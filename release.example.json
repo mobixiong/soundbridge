@@ -1,0 +1,8 @@
+{
+  "server_public": "your.server.ip",
+  "server_wg": "",
+  "server_user": "ubuntu",
+  "ssh_key": "~/.ssh/id_ed25519",
+  "remote_dir": "/var/www/soundbridge",
+  "base_url": "https://example.com/soundbridge"
+}

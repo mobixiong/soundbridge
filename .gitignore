@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+
+# Build artifacts & releases
+*.apk
+*.aab
+_dist/
+
+# Signing keys & local private config (NEVER commit)
+*.keystore
+*.jks
+signing.properties
+release.local.json
+pc/soundbridge/update_channel.json
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

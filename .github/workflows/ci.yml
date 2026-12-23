@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pc-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install numpy
+        run: python -m pip install --upgrade pip numpy
+      - name: Compile-check PC modules
+        run: |
+          python -m py_compile pc/main.py pc/launcher.pyw pc/soundbridge/*.py pc/tests/*.py
+      - name: Run unit & UDP integration tests
+        working-directory: pc
+        run: python -m unittest discover -s tests -v
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build Android debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundBridge-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
