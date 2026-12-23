@@ -42,6 +42,7 @@ from soundbridge import config as C  # noqa: E402
 from soundbridge import engine as E  # noqa: E402
 from soundbridge import network as N  # noqa: E402
 from soundbridge import protocol as P  # noqa: E402
+from soundbridge import sys_audio as SA  # noqa: E402
 from soundbridge import updater as U  # noqa: E402
 
 
@@ -313,6 +314,125 @@ class EngineIntegrationTests(unittest.TestCase):
             finally:
                 eng.stop()
                 phone.close()
+
+
+class AddressRankingTests(unittest.TestCase):
+    def test_prefers_physical_default_over_vpn_and_virtual(self) -> None:
+        entries = [
+            N.AddressEntry(
+                ip="10.0.0.2",
+                name="wg-office",
+                description="WireGuard Tunnel #2",
+                is_default=False,
+                is_virtual=N._is_virtual_adapter("wg-office", "WireGuard Tunnel #2", "10.0.0.2"),
+            ),
+            N.AddressEntry(
+                ip="10.1.0.2",
+                name="wg-home",
+                description="WireGuard Tunnel",
+                is_default=False,
+                is_virtual=N._is_virtual_adapter("wg-home", "WireGuard Tunnel", "10.1.0.2"),
+            ),
+            N.AddressEntry(
+                ip="198.18.0.1",
+                name="Meta",
+                description="Meta Tunnel",
+                is_default=False,
+                is_virtual=N._is_virtual_adapter("Meta", "Meta Tunnel", "198.18.0.1"),
+            ),
+            N.AddressEntry(
+                ip="192.168.42.10",
+                name="以太网 2",
+                description="Remote NDIS based Internet Sharing Device",
+                is_default=False,
+                is_virtual=N._is_virtual_adapter(
+                    "以太网 2", "Remote NDIS based Internet Sharing Device", "192.168.42.10"
+                ),
+            ),
+            N.AddressEntry(
+                ip="192.168.1.50",
+                name="WLAN",
+                description="Realtek RTL8852BE WiFi 6",
+                is_default=True,
+                is_virtual=N._is_virtual_adapter("WLAN", "Realtek RTL8852BE WiFi 6", "192.168.1.50"),
+            ),
+        ]
+        ranked = N.sort_address_entries(entries)
+        self.assertEqual(ranked[0].ip, "192.168.1.50")
+        self.assertEqual(ranked[1].ip, "192.168.42.10")
+        self.assertFalse(ranked[1].is_virtual)
+        self.assertTrue(all(e.is_virtual for e in ranked[2:]))
+
+
+class AutoSwitchSystemMicTests(unittest.TestCase):
+    def test_match_virtual_capture_endpoint(self) -> None:
+        eps = [
+            SA.CaptureEndpoint(id="realtek", name="麦克风阵列 (Realtek(R) Audio)"),
+            SA.CaptureEndpoint(id="cable-out", name="CABLE Output (VB-Audio Virtual Cable)"),
+            SA.CaptureEndpoint(id="womic", name="麦克风 (WO Mic Device)"),
+        ]
+        self.assertEqual(
+            SA.match_virtual_capture_endpoint("CABLE Input (VB-Audio Virtual Cable)", eps),
+            eps[1],
+        )
+        self.assertIsNone(SA.match_virtual_capture_endpoint("扬声器 (Realtek(R) Audio)", eps))
+
+    def test_engine_switches_and_restores_default_mic(self) -> None:
+        from unittest import mock
+
+        eps = [
+            SA.CaptureEndpoint(id="realtek", name="麦克风阵列 (Realtek(R) Audio)"),
+            SA.CaptureEndpoint(id="cable-out", name="CABLE Output (VB-Audio Virtual Cable)"),
+        ]
+        state = {0: "realtek", 1: "realtek", 2: "realtek"}
+        events = []
+
+        def fake_set(dev_id: str, role=None) -> bool:
+            if role is None:
+                for k in (0, 1, 2):
+                    state[k] = dev_id
+            else:
+                state[role] = dev_id
+            return True
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = pathlib.Path(td) / "config.json"
+            with mock.patch.object(SA, "list_capture_endpoints", return_value=eps), \
+                 mock.patch.object(SA, "get_default_capture_endpoints", side_effect=lambda: dict(state)), \
+                 mock.patch.object(SA, "set_default_capture_endpoint", side_effect=fake_set):
+                eng = E.Engine(port=0, config_file=cfg_path)
+                eng.on_event = lambda k, d: events.append((k, d))
+                eng.mic_output_device = A.DeviceInfo(
+                    index=1, name="CABLE Input (VB-Audio Virtual Cable)",
+                    channels=2, sample_rate=48000, loopback=False,
+                )
+                eng._running = True
+                eng.phones["p1"] = E.PhoneDevice(
+                    id="p1", name="Phone", addr=("127.0.0.1", 47120),
+                    state=E.ST_CONNECTED, role=P.ROLE_MIC,
+                )
+                try:
+                    eng._sync_system_default_mic()
+                    self.assertEqual(state, {0: "cable-out", 1: "cable-out", 2: "cable-out"})
+                    self.assertEqual(events[-1], ("sys_mic_changed", {"mode": "switched", "name": eps[1].name}))
+
+                    # 切回仅音响角色时自动恢复原默认麦克风。
+                    eng.phones["p1"].role = P.ROLE_SPEAKER
+                    eng._sync_system_default_mic()
+                    self.assertEqual(state, {0: "realtek", 1: "realtek", 2: "realtek"})
+                    self.assertEqual(events[-1], ("sys_mic_changed", {"mode": "restored", "name": eps[0].name}))
+                    self.assertEqual(eng._saved_default_capture_ids, {})
+
+                    # 若用户原本已设为 CABLE Output，则不接管也不误改回。
+                    state.update({0: "cable-out", 1: "cable-out", 2: "cable-out"})
+                    eng.phones["p1"].role = P.ROLE_MIC
+                    eng._sync_system_default_mic()
+                    self.assertEqual(eng._saved_default_capture_ids, {})
+                    eng.phones["p1"].role = P.ROLE_SPEAKER
+                    eng._sync_system_default_mic()
+                    self.assertEqual(state, {0: "cable-out", 1: "cable-out", 2: "cable-out"})
+                finally:
+                    eng.stop()
 
 
 if __name__ == "__main__":

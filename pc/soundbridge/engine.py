@@ -18,8 +18,16 @@ import numpy as np
 from . import audio as A
 from . import config as C
 from . import protocol as P
+from . import sys_audio as SA
 from . import updater as U
-from .network import JitterBuffer, Transport, local_addresses, pcm_from_payload
+from .network import (
+    AddressEntry,
+    JitterBuffer,
+    Transport,
+    local_address_entries,
+    local_addresses,
+    pcm_from_payload,
+)
 
 ST_PENDING = "pending"
 ST_CONNECTED = "connected"
@@ -130,6 +138,10 @@ class Engine:
         self.buffer_preset: str = str(self.cfg["buffer_preset"])
         self.auto_reconnect: bool = bool(self.cfg["auto_reconnect"])
         self.minimize_to_tray: bool = bool(self.cfg["minimize_to_tray"])
+        self.auto_switch_default_mic: bool = bool(self.cfg["auto_switch_default_mic"])
+        self._saved_default_capture_ids: Dict[str, str] = dict(self.cfg["saved_default_capture_ids"])
+        self._sys_mic_lock = threading.Lock()
+        self._sys_mic_active_id: str = ""
         self._suppress_auto_reconnect: bool = False
         self._manual_hosts: List[str] = list(self.cfg["manual_hosts"])
         self._trusted_phones: Dict[str, Dict[str, str]] = dict(self.cfg["trusted_phones"])
@@ -167,6 +179,8 @@ class Engine:
         self.cfg["buffer_preset"] = self.buffer_preset
         self.cfg["auto_reconnect"] = self.auto_reconnect
         self.cfg["minimize_to_tray"] = self.minimize_to_tray
+        self.cfg["auto_switch_default_mic"] = self.auto_switch_default_mic
+        self.cfg["saved_default_capture_ids"] = dict(self._saved_default_capture_ids)
         self.cfg["manual_hosts"] = list(self._manual_hosts[:10])
         self.cfg["trusted_phones"] = dict(self._trusted_phones)
         if self.capture_device is not None:
@@ -246,6 +260,78 @@ class Engine:
     def set_minimize_to_tray(self, enabled: bool) -> None:
         self.minimize_to_tray = bool(enabled)
         self._save_cfg()
+
+    def set_auto_switch_default_mic(self, enabled: bool) -> None:
+        self.auto_switch_default_mic = bool(enabled)
+        self._save_cfg()
+        self._sync_system_default_mic()
+
+    def _activate_system_default_mic(self) -> None:
+        if not self.auto_switch_default_mic or self.mic_output_device is None:
+            self._restore_system_default_mic()
+            return
+        with self._sys_mic_lock:
+            endpoints = SA.list_capture_endpoints()
+            target = SA.match_virtual_capture_endpoint(self.mic_output_device.name, endpoints)
+            if target is None:
+                # 切到了非虚拟输出设备，若此前接管过则恢复原默认麦
+                need_restore = bool(self._saved_default_capture_ids)
+            else:
+                need_restore = False
+                if not self._saved_default_capture_ids:
+                    defaults = SA.get_default_capture_endpoints()
+                    if not defaults:
+                        return
+                    if all(dev_id == target.id for dev_id in defaults.values()):
+                        # 用户自己已将系统默认输入设为目标虚拟麦，不抢占、断开也不覆盖。
+                        self._sys_mic_active_id = target.id
+                        return
+                    self._saved_default_capture_ids = {str(k): v for k, v in defaults.items()}
+                    self._save_cfg()
+                elif self._sys_mic_active_id == target.id:
+                    return
+                if SA.set_default_capture_endpoint(target.id):
+                    self._sys_mic_active_id = target.id
+                    self._emit("sys_mic_changed", {"mode": "switched", "name": target.name})
+                return
+        if need_restore:
+            self._restore_system_default_mic()
+
+    def _restore_system_default_mic(self) -> None:
+        with self._sys_mic_lock:
+            saved = dict(self._saved_default_capture_ids)
+            self._sys_mic_active_id = ""
+            if not saved:
+                return
+            self._saved_default_capture_ids.clear()
+            self._save_cfg()
+            endpoints = SA.list_capture_endpoints()
+            available_ids = {ep.id for ep in endpoints}
+            ep_names = {ep.id: ep.name for ep in endpoints}
+            restored_name = ""
+            for role_str, dev_id in saved.items():
+                if dev_id in available_ids:
+                    try:
+                        role_int = int(role_str)
+                    except ValueError:
+                        continue
+                    if SA.set_default_capture_endpoint(dev_id, role_int) and not restored_name:
+                        restored_name = ep_names.get(dev_id, "")
+            if restored_name:
+                self._emit("sys_mic_changed", {"mode": "restored", "name": restored_name})
+
+    def _sync_system_default_mic(self) -> None:
+        dev = self._active_device()
+        want_virtual = (
+            self._running
+            and self.auto_switch_default_mic
+            and dev is not None
+            and dev.mic_active
+        )
+        if want_virtual:
+            self._activate_system_default_mic()
+        else:
+            self._restore_system_default_mic()
 
     def is_trusted(self, phone_id: str) -> bool:
         return phone_id in self._trusted_phones
@@ -371,6 +457,9 @@ class Engine:
         if self._running:
             return
         self._running = True
+        # 若上次异常退出残留了接管记录，启动时自动恢复原系统默认麦克风。
+        if self._saved_default_capture_ids:
+            self._restore_system_default_mic()
         self.transport.start()
         t = threading.Thread(target=self._discovery_loop, daemon=True, name="sb-disc")
         t.start()
@@ -389,6 +478,7 @@ class Engine:
         for pid in active_ids:
             self.disconnect(pid, notify=True, manual=False)
         self._stop_audio_threads()
+        self._restore_system_default_mic()
         self._lan_apk_server.stop()
         self.transport.stop()
         self._save_cfg()
@@ -416,6 +506,9 @@ class Engine:
 
     def addresses(self) -> List[str]:
         return local_addresses()
+
+    def address_entries(self) -> List[AddressEntry]:
+        return local_address_entries()
 
     # ------------------------------------------------------------------ 发现
 
@@ -965,6 +1058,7 @@ class Engine:
                 self._start_send_thread_locked()
             if role in (P.ROLE_MIC, P.ROLE_BOTH):
                 self._start_play_thread_locked()
+        self._sync_system_default_mic()
 
     def restart_audio(self) -> None:
         """设备下拉框变化后重新打开当前连接的音频流。"""
@@ -977,6 +1071,7 @@ class Engine:
     def _stop_audio_threads(self) -> None:
         with self._audio_lock:
             self._stop_audio_threads_locked()
+        self._sync_system_default_mic()
 
     def _stop_audio_threads_locked(self) -> None:
         self._send_stop.set()

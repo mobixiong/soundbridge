@@ -465,8 +465,11 @@ class StatusDot(QWidget):
 
 
 class EmptyState(QWidget):
+    copyIpRequested = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._primary_ip = ""
         lay = QVBoxLayout(self)
         lay.setAlignment(Qt.AlignCenter)
         lay.setSpacing(12)
@@ -475,13 +478,56 @@ class EmptyState(QWidget):
         title.setStyleSheet("font-size:15px;font-weight:600;")
         title.setAlignment(Qt.AlignCenter)
         lay.addWidget(title)
+
+        self.ipBox = QFrame()
+        self.ipBox.setObjectName("codeBox")
+        ipLay = QHBoxLayout(self.ipBox)
+        ipLay.setContentsMargins(14, 8, 10, 8)
+        ipLay.setSpacing(10)
+        self.ipHint = QLabel("")
+        self.ipHint.setProperty("class", "faint")
+        ipLay.addWidget(self.ipHint)
+        self.ipVal = QLabel("")
+        self.ipVal.setProperty("class", "mono")
+        self.ipVal.setStyleSheet("font-size:14px;font-weight:600;color:#111827;")
+        self.ipVal.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ipLay.addWidget(self.ipVal)
+        self.ipCopyBtn = QPushButton("复制 IP")
+        self.ipCopyBtn.setObjectName("smallBtn")
+        self.ipCopyBtn.setCursor(Qt.PointingHandCursor)
+        self.ipCopyBtn.clicked.connect(self._on_copy_ip)
+        ipLay.addWidget(self.ipCopyBtn)
+        self.ipBox.hide()
+        lay.addWidget(self.ipBox, 0, Qt.AlignHCenter)
+
         sub = QLabel(
             "手机和电脑需要在同一局域网并打开 SoundBridge App。\n"
-            "如果路由器限制广播，可以点右上角「手动连接 IP」直接输入手机局域网 IP。"
+            "如果校园网/公司 Wi-Fi 隔离广播，请在手机端「手动连接 IP」输入上方本机 IP，\n"
+            "也可点右上角「手动连接 IP」输入手机 IP，或插线开启 USB 共享网络。"
         )
         sub.setProperty("class", "muted")
         sub.setAlignment(Qt.AlignCenter)
         lay.addWidget(sub)
+
+    def setPrimaryAddress(self, entry: Optional[N.AddressEntry]) -> None:
+        if entry is None:
+            self._primary_ip = ""
+            self.ipBox.hide()
+            return
+        self._primary_ip = entry.ip
+        tag = entry.name or "局域网"
+        if entry.is_virtual:
+            tag += " · VPN"
+        self.ipHint.setText(f"本机 IP（{tag}）")
+        self.ipVal.setText(entry.ip)
+        self.ipBox.show()
+
+    def _on_copy_ip(self) -> None:
+        if not self._primary_ip:
+            return
+        self.copyIpRequested.emit(self._primary_ip)
+        self.ipCopyBtn.setText("已复制")
+        QTimer.singleShot(1200, lambda: self.ipCopyBtn.setText("复制 IP"))
 
 
 class _EmptyArt(QWidget):
@@ -1035,10 +1081,38 @@ class MainWindow(QMainWindow):
         self.pcName = QLabel(self.engine.pc_name)
         self.pcName.setStyleSheet("font-size:14px;font-weight:600;")
         pcLay.addWidget(self.pcName)
-        self.pcAddrs = QLabel("")
-        self.pcAddrs.setProperty("class", "faint")
-        self.pcAddrs.setWordWrap(True)
-        pcLay.addWidget(self.pcAddrs)
+
+        self.pcAddrHint = QLabel("本机局域网 IP")
+        self.pcAddrHint.setProperty("class", "faint")
+        pcLay.addWidget(self.pcAddrHint)
+
+        addrBox = QFrame()
+        addrBox.setObjectName("codeBox")
+        addrBoxLay = QHBoxLayout(addrBox)
+        addrBoxLay.setContentsMargins(10, 6, 6, 6)
+        addrBoxLay.setSpacing(6)
+        self.pcPrimaryIp = QLabel("检测中...")
+        self.pcPrimaryIp.setProperty("class", "mono")
+        self.pcPrimaryIp.setStyleSheet("font-size:13px;font-weight:600;color:#111827;")
+        self.pcPrimaryIp.setMinimumWidth(0)
+        self.pcPrimaryIp.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        addrBoxLay.addWidget(self.pcPrimaryIp, 1)
+        self.pcCopyIpBtn = QPushButton("复制")
+        self.pcCopyIpBtn.setObjectName("smallBtn")
+        self.pcCopyIpBtn.setStyleSheet("padding: 3px 8px; font-size: 12px;")
+        self.pcCopyIpBtn.setCursor(Qt.PointingHandCursor)
+        self.pcCopyIpBtn.setMinimumWidth(46)
+        self.pcCopyIpBtn.clicked.connect(self._on_copy_primary_ip)
+        addrBoxLay.addWidget(self.pcCopyIpBtn)
+        pcLay.addWidget(addrBox)
+        self._primary_ip = ""
+
+        self.pcOtherAddrsHost = QWidget()
+        self.pcOtherAddrsLay = QVBoxLayout(self.pcOtherAddrsHost)
+        self.pcOtherAddrsLay.setContentsMargins(0, 2, 0, 0)
+        self.pcOtherAddrsLay.setSpacing(3)
+        self.pcOtherAddrsHost.hide()
+        pcLay.addWidget(self.pcOtherAddrsHost)
 
         fwRow = QHBoxLayout()
         fwRow.setSpacing(6)
@@ -1124,6 +1198,15 @@ class MainWindow(QMainWindow):
         self.trayChk.setChecked(self.engine.minimize_to_tray)
         self.trayChk.toggled.connect(self.engine.set_minimize_to_tray)
         prefLay.addWidget(self.trayChk)
+
+        self.autoMicChk = QCheckBox("连麦时自动切换系统默认输入")
+        self.autoMicChk.setToolTip(
+            "开启手机麦克风并选中虚拟声卡（如 VB-Cable）时，自动把 Windows 默认麦克风"
+            "切到对应的 CABLE Output；断开或退出时自动恢复原麦克风。"
+        )
+        self.autoMicChk.setChecked(self.engine.auto_switch_default_mic)
+        self.autoMicChk.toggled.connect(self._on_auto_switch_mic_toggled)
+        prefLay.addWidget(self.autoMicChk)
 
         updRow = QHBoxLayout()
         updRow.setSpacing(6)
@@ -1360,6 +1443,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.scroll, 1)
 
         self.empty = EmptyState()
+        self.empty.copyIpRequested.connect(self._copy_ip_text)
         self.listLay.insertWidget(0, self.empty)
 
         return wrap
@@ -1535,10 +1619,17 @@ class MainWindow(QMainWindow):
 
     def _on_manual_ip(self) -> None:
         recent = self.engine.manual_hosts()
-        default_ip = recent[0] if recent else "192.168."
+        if recent:
+            default_ip = recent[0]
+        elif self._primary_ip and self._primary_ip.count(".") == 3:
+            parts = self._primary_ip.split(".")
+            default_ip = ".".join(parts[:2] + [""]) if parts[0] == "10" else ".".join(parts[:3] + [""])
+        else:
+            default_ip = "192.168."
+        hint_self = f"\n（本机当前 IP：{self._primary_ip}）" if self._primary_ip else ""
         text, ok = QInputDialog.getText(
             self, "手动连接手机 IP",
-            "输入手机的局域网 IP（可在手机 WiFi 详情里查看）：",
+            f"输入手机的局域网 IP（可在手机 WiFi 详情里查看）：{hint_self}",
             text=default_ip,
         )
         if not ok or not text.strip():
@@ -1638,21 +1729,86 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 设备下拉
 
-    def _show_addresses(self) -> None:
-        addrs = self.engine.addresses()
-        if not addrs:
-            self.pcAddrs.setText("未检测到局域网地址")
+    def _copy_ip_text(self, ip: str) -> None:
+        if not ip:
             return
-        preferred = [a for a in addrs
-                     if a.startswith(("192.168.", "10.", "172.16.", "172.17.",
-                                      "172.18.", "172.19.", "172.2", "172.3"))]
-        shown = (preferred or addrs)[:2]
-        text = "  ".join(shown)
-        rest = len(addrs) - len(shown)
-        if rest > 0:
-            text += f"\n另有 {rest} 个网卡地址"
-        self.pcAddrs.setText(text)
-        self.pcAddrs.setToolTip("\n".join(addrs))
+        QApplication.clipboard().setText(ip)
+        self._toast(f"已复制本机 IP：{ip}")
+
+    def _on_copy_primary_ip(self) -> None:
+        if not self._primary_ip:
+            return
+        self._copy_ip_text(self._primary_ip)
+        self.pcCopyIpBtn.setText("已复制")
+        QTimer.singleShot(1200, lambda: self.pcCopyIpBtn.setText("复制"))
+
+    def _clear_other_addrs(self) -> None:
+        while self.pcOtherAddrsLay.count():
+            item = self.pcOtherAddrsLay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _show_addresses(self) -> None:
+        entries = self.engine.address_entries()
+        self._clear_other_addrs()
+        if not entries:
+            self._primary_ip = ""
+            self.pcAddrHint.setText("本机局域网 IP")
+            self.pcPrimaryIp.setText("未检测到")
+            self.pcCopyIpBtn.setEnabled(False)
+            self.pcOtherAddrsHost.hide()
+            self.empty.setPrimaryAddress(None)
+            return
+
+        primary = entries[0]
+        self._primary_ip = primary.ip
+        label_name = primary.name or "局域网"
+        if primary.is_virtual:
+            self.pcAddrHint.setText(f"{label_name}（虚拟/VPN 网卡）")
+        elif primary.is_default:
+            self.pcAddrHint.setText(f"{label_name} · 推荐给手机连接")
+        else:
+            self.pcAddrHint.setText(f"{label_name} · 局域网直连")
+        self.pcPrimaryIp.setText(primary.ip)
+        self.pcPrimaryIp.setToolTip(f"{primary.name}\n{primary.description}\n点击右侧按钮复制 IP")
+        self.pcCopyIpBtn.setEnabled(True)
+        self.empty.setPrimaryAddress(primary)
+
+        others = entries[1:]
+        if others:
+            sep = QLabel("其他活动网卡（点击 IP 复制）")
+            sep.setProperty("class", "faint")
+            sep.setStyleSheet("font-size:11px;margin-top:2px;")
+            self.pcOtherAddrsLay.addWidget(sep)
+            for e in others:
+                row = QWidget()
+                rl = QHBoxLayout(row)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(4)
+                tag = e.name or "网卡"
+                if e.is_virtual and "vpn" not in tag.lower():
+                    tag += " (VPN)"
+                name_lbl = QLabel(tag)
+                name_lbl.setProperty("class", "faint")
+                name_lbl.setStyleSheet("font-size:11px;")
+                name_lbl.setMinimumWidth(0)
+                name_lbl.setToolTip(f"{e.name}\n{e.description}")
+                rl.addWidget(name_lbl, 1)
+                ip_btn = QPushButton(e.ip)
+                ip_btn.setObjectName("ghostMuted")
+                ip_btn.setCursor(Qt.PointingHandCursor)
+                ip_btn.setStyleSheet(
+                    "font-family:'Cascadia Mono','Consolas','Courier New',monospace;"
+                    "font-size:11px;padding:1px 3px;"
+                )
+                ip_btn.setToolTip(f"点击复制 {e.ip}（{e.name or e.description}）")
+                ip_btn.clicked.connect(lambda _c=False, addr=e.ip: self._copy_ip_text(addr))
+                rl.addWidget(ip_btn)
+                self.pcOtherAddrsLay.addWidget(row)
+            self.pcOtherAddrsHost.show()
+        else:
+            self.pcOtherAddrsHost.hide()
 
     def _select_by_device(self, combo: QComboBox, target) -> bool:
         if target is None:
@@ -1728,9 +1884,14 @@ class MainWindow(QMainWindow):
             self.micHint.setText("没有可用输出设备")
             return
         if "cable" in dev.name.lower() or "virtual" in dev.name.lower():
-            self.micHint.setText(
-                "已选中虚拟声卡。在会议/录音软件中选择对应的「CABLE Output」即可使用手机麦克风。"
-            )
+            if self.engine.auto_switch_default_mic:
+                self.micHint.setText(
+                    "已选中虚拟声卡。连上手机麦克风会自动切为系统默认输入（断开自动恢复）。"
+                )
+            else:
+                self.micHint.setText(
+                    "已选中虚拟声卡。在会议/录音软件中选择对应的「CABLE Output」即可使用手机麦克风。"
+                )
         else:
             self.micHint.setText(
                 "未检测到虚拟声卡（推荐安装免费 VB-Cable）。直接选物理扬声器会把手机麦声音外放出来。"
@@ -1740,6 +1901,10 @@ class MainWindow(QMainWindow):
         self.engine.capture_device = self.capCombo.currentData()
         self.engine.save_device_prefs()
         self.engine.restart_audio()
+
+    def _on_auto_switch_mic_toggled(self, checked: bool) -> None:
+        self.engine.set_auto_switch_default_mic(checked)
+        self._update_mic_hint()
 
     def _on_mic_changed(self, _i: int) -> None:
         self.engine.mic_output_device = self.micCombo.currentData()
@@ -1772,6 +1937,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "配对被拒绝", "手机拒绝了这次配对请求。")
         elif kind == "mute_changed":
             self._sync_audio_controls_from_engine()
+        elif kind == "sys_mic_changed":
+            mode = data.get("mode", "")
+            name = data.get("name", "")
+            if mode == "switched" and name:
+                self._toast(f"已自动将系统默认麦克风切到 {name}")
+            elif mode == "restored" and name:
+                self._toast(f"已自动恢复系统默认麦克风：{name}")
         elif kind == "disconnected":
             reason = data.get("reason")
             if reason == "timeout":

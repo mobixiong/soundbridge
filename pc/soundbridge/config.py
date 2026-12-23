@@ -46,6 +46,8 @@ def default_config() -> Dict[str, Any]:
         "auto_reconnect": True,
         "last_phone_id": "",
         "minimize_to_tray": True,
+        "auto_switch_default_mic": True,
+        "saved_default_capture_ids": {},
         "update_manifest_url": "",
         "manual_hosts": [],
         "trusted_phones": {},
@@ -90,6 +92,13 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
                 "name": str(entry.get("name", "")),
             }
     cfg["trusted_phones"] = cleaned_trust
+    raw_saved = cfg.get("saved_default_capture_ids", {})
+    cleaned_saved: Dict[str, str] = {}
+    if isinstance(raw_saved, dict):
+        for role_k, dev_id in raw_saved.items():
+            if str(role_k) in ("0", "1", "2") and isinstance(dev_id, str) and dev_id.strip():
+                cleaned_saved[str(role_k)] = dev_id.strip()
+    cfg["saved_default_capture_ids"] = cleaned_saved
     if needs_save and path is None:
         save_config(cfg, target)
     return cfg

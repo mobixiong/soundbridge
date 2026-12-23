@@ -7,6 +7,7 @@
 """
 
 import ctypes
+from dataclasses import dataclass
 import json
 import socket
 import struct
@@ -45,6 +46,242 @@ def _distance(base: int, seq: int) -> int:
     return (seq - base) & _SEQ_MASK
 
 
+@dataclass(frozen=True)
+class AddressEntry:
+    ip: str
+    mask: str = ""
+    name: str = ""
+    description: str = ""
+    is_default: bool = False
+    is_virtual: bool = False
+
+
+_VIRTUAL_KEYWORDS = (
+    "wireguard", "wintun", "vpn", "tap-", "tap ", "tun", "virtual", "vmware",
+    "virtualbox", "hyper-v", "vethernet", "docker", "wsl", "clash", "mihomo",
+    "meta", "sangfor", "atrust", "oray", "zerotier", "tailscale", "radmin",
+    "hamachi", "loopback", "bluetooth", "蓝牙", "tunnel", "teredo", "isatap",
+)
+
+
+def _is_private_ipv4(ip: str) -> bool:
+    if ip.startswith("192.168.") or ip.startswith("10."):
+        return True
+    if ip.startswith("172."):
+        parts = ip.split(".")
+        if len(parts) == 4 and parts[1].isdigit():
+            second = int(parts[1])
+            return 16 <= second <= 31
+    return False
+
+
+def _is_virtual_adapter(name: str, description: str, ip: str) -> bool:
+    if ip.startswith("198.18.") or ip.startswith("198.19."):
+        return True
+    blob = f"{name} {description}".lower()
+    if "remote ndis" in blob:
+        # Android USB 共享网络，属于物理直连网卡。
+        return False
+    return any(kw in blob for kw in _VIRTUAL_KEYWORDS)
+
+
+def _prefix_to_mask(prefix_len: int) -> str:
+    prefix = max(0, min(32, int(prefix_len)))
+    if prefix == 0:
+        return "0.0.0.0"
+    mask_int = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+    return socket.inet_ntoa(struct.pack("!I", mask_int))
+
+
+def sort_address_entries(entries: List[AddressEntry]) -> List[AddressEntry]:
+    """优先展示物理 WLAN / 以太网 / USB 共享网卡，VPN 与虚拟网卡排在后面。"""
+    def _rank(e: AddressEntry) -> Tuple[int, int, int, int, str, str]:
+        blob = f"{e.name} {e.description}".lower()
+        is_lan_phys = (
+            not e.is_virtual
+            and any(k in blob for k in ("wlan", "wi-fi", "wifi", "wireless", "以太网", "ethernet", "remote ndis", "ndis"))
+        )
+        return (
+            0 if not e.is_virtual else 1,
+            0 if e.is_default else 1,
+            0 if is_lan_phys else 1,
+            0 if _is_private_ipv4(e.ip) else 1,
+            e.name.lower(),
+            e.ip,
+        )
+
+    return sorted(entries, key=_rank)
+
+
+def _windows_adapter_entries() -> List[AddressEntry]:
+    """通过 Windows iphlpapi.GetAdaptersAddresses 获取活动 IPv4 网卡详情。"""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes.wintypes as wt
+
+        class _SOCKADDR(ctypes.Structure):
+            _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+        class _SOCKET_ADDRESS(ctypes.Structure):
+            _fields_ = [("lpSockaddr", ctypes.POINTER(_SOCKADDR)), ("iSockaddrLength", ctypes.c_int)]
+
+        class _IP_ADAPTER_UNICAST_ADDRESS(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_UNICAST_ADDRESS._fields_ = [
+            ("Length", wt.ULONG),
+            ("Flags", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+            ("Address", _SOCKET_ADDRESS),
+            ("PrefixOrigin", ctypes.c_int),
+            ("SuffixOrigin", ctypes.c_int),
+            ("DadState", ctypes.c_int),
+            ("ValidLifetime", wt.ULONG),
+            ("PreferredLifetime", wt.ULONG),
+            ("LeaseLifetime", wt.ULONG),
+            ("OnLinkPrefixLength", ctypes.c_ubyte),
+        ]
+
+        class _IP_ADAPTER_ANYCAST_OR_MULTICAST(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_ANYCAST_OR_MULTICAST._fields_ = [
+            ("Length", wt.ULONG),
+            ("Flags", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_ANYCAST_OR_MULTICAST)),
+            ("Address", _SOCKET_ADDRESS),
+        ]
+
+        class _IP_ADAPTER_DNS_SERVER(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_DNS_SERVER._fields_ = [
+            ("Length", wt.ULONG),
+            ("Reserved", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_DNS_SERVER)),
+            ("Address", _SOCKET_ADDRESS),
+        ]
+
+        class _IP_ADAPTER_PREFIX(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_PREFIX._fields_ = [
+            ("Length", wt.ULONG),
+            ("Flags", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_PREFIX)),
+            ("Address", _SOCKET_ADDRESS),
+            ("PrefixLength", wt.ULONG),
+        ]
+
+        class _IP_ADAPTER_GATEWAY(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_GATEWAY._fields_ = [
+            ("Length", wt.ULONG),
+            ("Reserved", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_GATEWAY)),
+            ("Address", _SOCKET_ADDRESS),
+        ]
+
+        class _IP_ADAPTER_ADDRESSES(ctypes.Structure):
+            pass
+
+        _IP_ADAPTER_ADDRESSES._fields_ = [
+            ("Length", wt.ULONG),
+            ("IfIndex", wt.DWORD),
+            ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+            ("AdapterName", ctypes.c_char_p),
+            ("FirstUnicastAddress", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+            ("FirstAnycastAddress", ctypes.POINTER(_IP_ADAPTER_ANYCAST_OR_MULTICAST)),
+            ("FirstMulticastAddress", ctypes.POINTER(_IP_ADAPTER_ANYCAST_OR_MULTICAST)),
+            ("FirstDnsServerAddress", ctypes.POINTER(_IP_ADAPTER_DNS_SERVER)),
+            ("DnsSuffix", wt.LPWSTR),
+            ("Description", wt.LPWSTR),
+            ("FriendlyName", wt.LPWSTR),
+            ("PhysicalAddress", ctypes.c_ubyte * 8),
+            ("PhysicalAddressLength", wt.DWORD),
+            ("Flags", wt.DWORD),
+            ("Mtu", wt.DWORD),
+            ("IfType", wt.DWORD),
+            ("OperStatus", ctypes.c_int),
+            ("Ipv6IfIndex", wt.DWORD),
+            ("ZoneIndices", wt.DWORD * 16),
+            ("FirstPrefix", ctypes.POINTER(_IP_ADAPTER_PREFIX)),
+            ("TransmitLinkSpeed", ctypes.c_uint64),
+            ("ReceiveLinkSpeed", ctypes.c_uint64),
+            ("FirstWinsServerAddress", ctypes.c_void_p),
+            ("FirstGatewayAddress", ctypes.POINTER(_IP_ADAPTER_GATEWAY)),
+        ]
+
+        AF_INET = 2
+        GAA_FLAG_INCLUDE_GATEWAYS = 0x0080
+        IfOperStatusUp = 1
+        ERROR_BUFFER_OVERFLOW = 111
+
+        iphlpapi = ctypes.windll.iphlpapi
+        size = wt.ULONG(15000)
+        buf = ctypes.create_string_buffer(size.value)
+        ret = iphlpapi.GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, None, buf, ctypes.byref(size))
+        if ret == ERROR_BUFFER_OVERFLOW:
+            buf = ctypes.create_string_buffer(size.value)
+            ret = iphlpapi.GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, None, buf, ctypes.byref(size))
+        if ret != 0:
+            return []
+
+        entries: List[AddressEntry] = []
+        seen: set[str] = set()
+        ptr = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+        while ptr:
+            ad = ptr.contents
+            # 仅采集 Up 状态且非回环网卡（IfType 24 = loopback）
+            if ad.OperStatus == IfOperStatusUp and ad.IfType != 24:
+                name = ad.FriendlyName or ""
+                desc = ad.Description or ""
+                has_gw = bool(ad.FirstGatewayAddress)
+                gw_ptr = ad.FirstGatewayAddress
+                has_v4_gw = False
+                while gw_ptr:
+                    sa = gw_ptr.contents.Address.lpSockaddr
+                    if sa and sa.contents.sa_family == AF_INET:
+                        gw_ip = socket.inet_ntoa(bytes(sa.contents.sa_data[2:6]))
+                        if gw_ip != "0.0.0.0":
+                            has_v4_gw = True
+                            break
+                    gw_ptr = gw_ptr.contents.Next
+                is_def = has_gw and has_v4_gw
+
+                u_ptr = ad.FirstUnicastAddress
+                while u_ptr:
+                    u = u_ptr.contents
+                    sa = u.Address.lpSockaddr
+                    if sa and sa.contents.sa_family == AF_INET:
+                        ip_str = socket.inet_ntoa(bytes(sa.contents.sa_data[2:6]))
+                        if (
+                            ip_str != "0.0.0.0"
+                            and not ip_str.startswith("127.")
+                            and not ip_str.startswith("169.254.")
+                            and ip_str not in seen
+                        ):
+                            seen.add(ip_str)
+                            mask_str = _prefix_to_mask(u.OnLinkPrefixLength)
+                            entries.append(
+                                AddressEntry(
+                                    ip=ip_str,
+                                    mask=mask_str,
+                                    name=name,
+                                    description=desc,
+                                    is_default=is_def,
+                                    is_virtual=_is_virtual_adapter(name, desc, ip_str),
+                                )
+                            )
+                    u_ptr = u.Next
+            ptr = ad.Next
+        return sort_address_entries(entries)
+    except Exception:
+        return []
+
+
 def _windows_ipv4_entries() -> List[Tuple[str, str]]:
     """通过 Windows iphlpapi.GetIpAddrTable 获取所有活动 IPv4 接口的 (ip, mask)。"""
     if sys.platform != "win32":
@@ -81,36 +318,62 @@ def _windows_ipv4_entries() -> List[Tuple[str, str]]:
         return []
 
 
-def local_addresses() -> list:
-    """列出本机所有活动 IPv4 地址，用于界面展示与逐网卡广播。"""
-    addrs = {ip for ip, _mask in _windows_ipv4_entries()}
+def local_address_entries() -> List[AddressEntry]:
+    """返回排序后的本机活动 IPv4 网卡列表（物理/局域网优先，VPN/虚拟在后）。"""
+    entries = _windows_adapter_entries()
+    if entries:
+        return entries
+
+    fallback: Dict[str, AddressEntry] = {}
+    for ip, mask in _windows_ipv4_entries():
+        fallback[ip] = AddressEntry(ip=ip, mask=mask, is_virtual=_is_virtual_adapter("", "", ip))
     try:
         host = socket.gethostname()
         for info in socket.getaddrinfo(host, None, socket.AF_INET):
             ip = info[4][0]
-            if not ip.startswith("127.") and not ip.startswith("169.254."):
-                addrs.add(ip)
+            if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in fallback:
+                fallback[ip] = AddressEntry(ip=ip, is_virtual=_is_virtual_adapter("", "", ip))
     except Exception:
         pass
-    # 兜底：用 UDP connect 探测出口地址
+    # 兜底：用 UDP connect 探测默认出口地址
     for probe in ("8.8.8.8", "192.168.1.1", "10.0.0.1"):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.connect((probe, 80))
                 ip = sock.getsockname()[0]
                 if not ip.startswith("127.") and not ip.startswith("169.254."):
-                    addrs.add(ip)
+                    existing = fallback.get(ip)
+                    if existing is None:
+                        fallback[ip] = AddressEntry(
+                            ip=ip, is_default=True, is_virtual=_is_virtual_adapter("", "", ip)
+                        )
+                    elif not existing.is_default:
+                        fallback[ip] = AddressEntry(
+                            ip=existing.ip,
+                            mask=existing.mask,
+                            name=existing.name,
+                            description=existing.description,
+                            is_default=True,
+                            is_virtual=existing.is_virtual,
+                        )
         except Exception:
             pass
-    addrs.discard("0.0.0.0")
-    return sorted(addrs)
+    fallback.pop("0.0.0.0", None)
+    return sort_address_entries(list(fallback.values()))
+
+
+def local_addresses() -> list:
+    """列出本机所有活动 IPv4 地址（按推荐优先级排序）。"""
+    return [e.ip for e in local_address_entries()]
 
 
 def broadcast_addresses() -> list:
     """每个网卡的精确子网定向广播地址 + 全局广播。"""
     targets = {"255.255.255.255"}
-    win_entries = _windows_ipv4_entries()
-    for ip_str, mask_str in win_entries:
+    entries = [(e.ip, e.mask) for e in _windows_adapter_entries() if e.mask]
+    if not entries:
+        entries = _windows_ipv4_entries()
+    for ip_str, mask_str in entries:
         try:
             ip_int = struct.unpack("!I", socket.inet_aton(ip_str))[0]
             mask_int = struct.unpack("!I", socket.inet_aton(mask_str))[0]
@@ -120,7 +383,7 @@ def broadcast_addresses() -> list:
             targets.add(socket.inet_ntoa(struct.pack("!I", bcast_int)))
         except Exception:
             pass
-    if not win_entries:
+    if not entries:
         for addr in local_addresses():
             parts = addr.split(".")
             if len(parts) == 4:
