@@ -38,6 +38,7 @@ if str(PC_ROOT) not in sys.path:
     sys.path.insert(0, str(PC_ROOT))
 
 from soundbridge import audio as A  # noqa: E402
+from soundbridge import autostart as AS  # noqa: E402
 from soundbridge import config as C  # noqa: E402
 from soundbridge import engine as E  # noqa: E402
 from soundbridge import network as N  # noqa: E402
@@ -433,6 +434,44 @@ class AutoSwitchSystemMicTests(unittest.TestCase):
                     self.assertEqual(state, {0: "cable-out", 1: "cable-out", 2: "cable-out"})
                 finally:
                     eng.stop()
+
+
+class AutoStartTests(unittest.TestCase):
+    def test_build_launch_command_uses_pythonw_and_autostart_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            py = root / "python.exe"
+            pyw = root / "pythonw.exe"
+            launcher = root / "launcher.pyw"
+            py.write_bytes(b"")
+            pyw.write_bytes(b"")
+            launcher.write_bytes(b"")
+            cmd = AS.build_launch_command(launcher_path=launcher, executable=py, hidden=True)
+            self.assertEqual(cmd, f'"{pyw}" "{launcher}" {AS.AUTOSTART_FLAG}')
+            cmd_visible = AS.build_launch_command(launcher_path=launcher, executable=py, hidden=False)
+            self.assertEqual(cmd_visible, f'"{pyw}" "{launcher}"')
+
+    def test_sync_auto_start_and_default_config(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = C.load_config(pathlib.Path(td) / "config.json")
+            self.assertTrue(cfg["auto_start"])
+
+        with mock.patch.object(AS, "get_auto_start_command", return_value=None), \
+             mock.patch.object(AS, "set_auto_start", return_value=True) as mock_set:
+            self.assertTrue(AS.sync_auto_start(True, command='"pyw" "launcher.pyw" --autostart'))
+            mock_set.assert_called_once_with(True, '"pyw" "launcher.pyw" --autostart', AS.APP_VALUE_NAME)
+
+        with mock.patch.object(AS, "get_auto_start_command", return_value='"pyw" "launcher.pyw" --autostart'), \
+             mock.patch.object(AS, "set_auto_start", return_value=True) as mock_set:
+            self.assertTrue(AS.sync_auto_start(True, command='"pyw" "launcher.pyw" --autostart'))
+            mock_set.assert_not_called()
+
+        with mock.patch.object(AS, "get_auto_start_command", return_value='"old" "launcher.pyw"'), \
+             mock.patch.object(AS, "set_auto_start", return_value=True) as mock_set:
+            self.assertTrue(AS.sync_auto_start(False))
+            mock_set.assert_called_once_with(False, name=AS.APP_VALUE_NAME)
 
 
 if __name__ == "__main__":

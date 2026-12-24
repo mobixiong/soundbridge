@@ -46,6 +46,7 @@ def default_config() -> Dict[str, Any]:
         "auto_reconnect": True,
         "last_phone_id": "",
         "minimize_to_tray": True,
+        "auto_start": True,
         "auto_switch_default_mic": True,
         "saved_default_capture_ids": {},
         "update_manifest_url": "",

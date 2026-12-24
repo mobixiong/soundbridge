@@ -138,6 +138,7 @@ class Engine:
         self.buffer_preset: str = str(self.cfg["buffer_preset"])
         self.auto_reconnect: bool = bool(self.cfg["auto_reconnect"])
         self.minimize_to_tray: bool = bool(self.cfg["minimize_to_tray"])
+        self.auto_start: bool = bool(self.cfg["auto_start"])
         self.auto_switch_default_mic: bool = bool(self.cfg["auto_switch_default_mic"])
         self._saved_default_capture_ids: Dict[str, str] = dict(self.cfg["saved_default_capture_ids"])
         self._sys_mic_lock = threading.Lock()
@@ -179,6 +180,7 @@ class Engine:
         self.cfg["buffer_preset"] = self.buffer_preset
         self.cfg["auto_reconnect"] = self.auto_reconnect
         self.cfg["minimize_to_tray"] = self.minimize_to_tray
+        self.cfg["auto_start"] = self.auto_start
         self.cfg["auto_switch_default_mic"] = self.auto_switch_default_mic
         self.cfg["saved_default_capture_ids"] = dict(self._saved_default_capture_ids)
         self.cfg["manual_hosts"] = list(self._manual_hosts[:10])
@@ -259,6 +261,10 @@ class Engine:
 
     def set_minimize_to_tray(self, enabled: bool) -> None:
         self.minimize_to_tray = bool(enabled)
+        self._save_cfg()
+
+    def set_auto_start(self, enabled: bool) -> None:
+        self.auto_start = bool(enabled)
         self._save_cfg()
 
     def set_auto_switch_default_mic(self, enabled: bool) -> None:

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__ as APP_VERSION
 from . import audio as A
+from . import autostart as AS
 from . import config as C
 from . import network as N
 from . import protocol as P
@@ -1189,6 +1190,18 @@ class MainWindow(QMainWindow):
         t3.setProperty("class", "sectionLabel")
         prefLay.addWidget(t3)
 
+        self.autoStartChk = QCheckBox("开机自启动（后台常驻托盘）")
+        self.autoStartChk.setToolTip(
+            "登录 Windows 后自动无黑框启动到系统托盘，自动发现并重连已信任手机。"
+        )
+        self.autoStartChk.setChecked(self.engine.auto_start)
+        if AS.is_supported():
+            self.autoStartChk.toggled.connect(self._on_auto_start_toggled)
+        else:
+            self.autoStartChk.setEnabled(False)
+            self.autoStartChk.setToolTip("当前系统暂不支持自动写入开机启动项。")
+        prefLay.addWidget(self.autoStartChk)
+
         self.autoReconnChk = QCheckBox("自动重连已信任手机")
         self.autoReconnChk.setChecked(self.engine.auto_reconnect)
         self.autoReconnChk.toggled.connect(self.engine.set_auto_reconnect)
@@ -1902,6 +1915,22 @@ class MainWindow(QMainWindow):
         self.engine.save_device_prefs()
         self.engine.restart_audio()
 
+    def _on_auto_start_toggled(self, checked: bool) -> None:
+        if not AS.set_auto_start(checked):
+            self.autoStartChk.blockSignals(True)
+            self.autoStartChk.setChecked(not checked)
+            self.autoStartChk.blockSignals(False)
+            QMessageBox.warning(
+                self, "设置开机自启动失败",
+                "无法修改 Windows 当前用户开机启动项（HKCU Run）。\n"
+                "请检查是否被安全软件拦截，或稍后重试。",
+            )
+            return
+        self.engine.set_auto_start(checked)
+        self._toast(
+            "已开启开机自启动（登录后静默常驻托盘）" if checked else "已关闭开机自启动"
+        )
+
     def _on_auto_switch_mic_toggled(self, checked: bool) -> None:
         self.engine.set_auto_switch_default_mic(checked)
         self._update_mic_hint()
@@ -2171,7 +2200,15 @@ def main() -> int:
             "请检查是否已经打开了另一个 SoundBridge 窗口（可能缩在右下角托盘里），或有其他程序占用了该端口。")
         return 1
     win = MainWindow(engine)
-    win.show()
+    if AS.is_supported():
+        AS.sync_auto_start(engine.auto_start)
+    start_hidden = (
+        AS.AUTOSTART_FLAG in sys.argv[1:]
+        and win._tray is not None
+        and win._tray.isVisible()
+    )
+    if not start_hidden:
+        win.show()
     return app.exec()
 
 
